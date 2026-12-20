@@ -1,0 +1,53 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip the project
+        run: |
+          ZIP=$(ls *.zip | head -n 1)
+          echo "Using $ZIP"
+          mkdir -p /tmp/proj
+          unzip -q "$ZIP" -d /tmp/proj
+          # The project root is the folder that contains package.json
+          ROOT=$(dirname "$(find /tmp/proj -name package.json -not -path '*/node_modules/*' | head -n 1)")
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        working-directory: ${{ env.ROOT }}
+        run: |
+          pip install pillow
+          npm install --no-audit --no-fund
+
+      - name: Generate Android project
+        working-directory: ${{ env.ROOT }}
+        run: |
+          npx cap add android
+          python3 tools/prepare_android.py
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: ${{ env.ROOT }}/android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: stagehand-rp-apk
+          path: ${{ env.ROOT }}/android/app/build/outputs/apk/debug/*.apk

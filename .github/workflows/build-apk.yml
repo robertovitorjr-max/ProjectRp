@@ -1,4 +1,5 @@
 name: Build APK from project.zip
+# Zen_AI workflow v2
 
 # Put this file in your build repo at .github/workflows/build-from-zip.yml
 # Zen_AI uploads a zip to the repo; every push builds an APK from it.
@@ -17,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Find project and detect type
         run: |
@@ -25,16 +26,11 @@ jobs:
           echo "Files in repo:"
           git -c core.quotepath=off ls-files | head -50
 
-          # Pick the zip: one added in this push, else project.zip, else any zip.
-          ZIP=""
-          CHANGED=$(git -c core.quotepath=off diff --name-only HEAD^ HEAD 2>/dev/null | grep -i '\.zip$' | head -1 || true)
-          if [ -n "$CHANGED" ] && [ -f "$CHANGED" ]; then
-            ZIP="$CHANGED"
-          elif [ -f project.zip ]; then
-            ZIP="project.zip"
-          else
-            ZIP=$(git -c core.quotepath=off ls-files | grep -i '\.zip$' | head -1 || true)
-          fi
+          echo "Zen_AI workflow v2"
+          # Pick the zip that was uploaded most recently.
+          ZIP=$(git -c core.quotepath=off ls-files | grep -i '\.zip$' | while IFS= read -r f; do
+            printf '%s\t%s\n' "$(git log -1 --format=%ct -- "$f")" "$f"
+          done | sort -rn | head -1 | cut -f2- || true)
 
           rm -rf work && mkdir work
           if [ -n "$ZIP" ]; then
@@ -106,6 +102,12 @@ jobs:
           if ! grep -q 'android.permission.INTERNET' "$MANIFEST"; then
             sed -i '0,/<manifest[^>]*>/s//&\n    <uses-permission android:name="android.permission.INTERNET"\/>/' "$MANIFEST"
           fi
+          # project-specific Android setup (services, permissions, icons)
+          if [ -f ci/android_setup.sh ]; then
+            bash ci/android_setup.sh
+          else
+            echo "This project has no ci/android_setup.sh"
+          fi
           flutter pub get
           flutter build apk --release
 
@@ -164,6 +166,23 @@ jobs:
           fi
           cp "$APK" dist/App.apk
           ls -la dist
+
+      # Zen_AI only: prove the finished APK has what background mode needs.
+      - name: Check the APK
+        if: env.KIND == 'flutter'
+        run: |
+          set -e
+          if [ ! -f "$ROOT/ci/android_setup.sh" ]; then exit 0; fi
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          "$AAPT" dump xmltree dist/App.apk --file AndroidManifest.xml > manifest.txt
+          for NEED in flutter_foreground_task.service.ForegroundService flutter_overlay_window.OverlayService REQUEST_IGNORE_BATTERY_OPTIMIZATIONS REQUEST_INSTALL_PACKAGES; do
+            if grep -q "$NEED" manifest.txt; then
+              echo "OK: $NEED"
+            else
+              echo "MISSING from APK: $NEED"
+              exit 1
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:

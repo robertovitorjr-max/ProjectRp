@@ -1,14 +1,13 @@
 name: Build APK from project.zip
 
 # Put this file in your build repo at .github/workflows/build-from-zip.yml
-# Zen_AI uploads project.zip to the repo root; every upload builds an APK.
+# Zen_AI uploads a zip to the repo; every push builds an APK from it.
+# The zip can have any name and sit in any folder. With no zip, the repo files are built.
 # Supports: Flutter projects (pubspec.yaml), Android Gradle projects, and
 # plain static web apps (index.html, wrapped with Capacitor).
 
 on:
   push:
-    paths:
-      - project.zip
   workflow_dispatch:
 
 jobs:
@@ -17,29 +16,57 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-      - name: Unzip and detect project type
+      - name: Find project and detect type
         run: |
           set -e
-          rm -rf work && mkdir work
-          unzip -q project.zip -d work
-          ROOT=work
-          # zip made from a single folder: step into it
-          if [ "$(ls -A work | wc -l)" = "1" ] && [ -d "work/$(ls -A work)" ]; then
-            ROOT="work/$(ls -A work)"
-          fi
-          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
-          if [ -f "$ROOT/pubspec.yaml" ]; then
-            echo "KIND=flutter" >> "$GITHUB_ENV"
-          elif [ -f "$ROOT/settings.gradle" ] || [ -f "$ROOT/settings.gradle.kts" ] || [ -f "$ROOT/build.gradle" ] || [ -f "$ROOT/build.gradle.kts" ]; then
-            echo "KIND=gradle" >> "$GITHUB_ENV"
-          elif [ -f "$ROOT/index.html" ]; then
-            echo "KIND=web" >> "$GITHUB_ENV"
+          echo "Files in repo:"
+          git -c core.quotepath=off ls-files | head -50
+
+          # Pick the zip: one added in this push, else project.zip, else any zip.
+          ZIP=""
+          CHANGED=$(git -c core.quotepath=off diff --name-only HEAD^ HEAD 2>/dev/null | grep -i '\.zip$' | head -1 || true)
+          if [ -n "$CHANGED" ] && [ -f "$CHANGED" ]; then
+            ZIP="$CHANGED"
+          elif [ -f project.zip ]; then
+            ZIP="project.zip"
           else
-            echo "Could not detect the project type. Need pubspec.yaml, Gradle files or index.html."
-            ls -la "$ROOT"
+            ZIP=$(git -c core.quotepath=off ls-files | grep -i '\.zip$' | head -1 || true)
+          fi
+
+          rm -rf work && mkdir work
+          if [ -n "$ZIP" ]; then
+            echo "Using zip: $ZIP"
+            unzip -q -o "$ZIP" -d work
+          else
+            echo "No zip in the repo. Using the files in the repo."
+            tar --exclude=./.git --exclude=./.github --exclude=./work -cf - . | tar -xf - -C work
+          fi
+
+          # Find the project folder (shallowest match), even inside a sub-folder of the zip.
+          ROOT=""
+          KIND=""
+          for entry in "pubspec.yaml:flutter" "settings.gradle:gradle" "settings.gradle.kts:gradle" "build.gradle:gradle" "build.gradle.kts:gradle" "index.html:web"; do
+            marker="${entry%%:*}"
+            kind="${entry##*:}"
+            f=$(find work -maxdepth 5 -name "$marker" -not -path '*/node_modules/*' | awk '{print gsub("/","/") " " $0}' | sort -n | head -1 | cut -d' ' -f2- || true)
+            if [ -n "$f" ]; then
+              ROOT=$(dirname "$f")
+              KIND=$kind
+              break
+            fi
+          done
+
+          if [ -z "$KIND" ]; then
+            echo "Could not detect the project type. Need pubspec.yaml, Gradle files or index.html. Contents:"
+            find work -maxdepth 3 | head -80
             exit 1
           fi
+          echo "Detected: $KIND in $ROOT"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "KIND=$KIND" >> "$GITHUB_ENV"
 
       - uses: actions/setup-java@v4
         with:

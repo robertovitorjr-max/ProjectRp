@@ -1,53 +1,131 @@
-name: Build APK
+name: Build APK from project.zip
+
+# Put this file in your build repo at .github/workflows/build-from-zip.yml
+# Zen_AI uploads project.zip to the repo root; every upload builds an APK.
+# Supports: Flutter projects (pubspec.yaml), Android Gradle projects, and
+# plain static web apps (index.html, wrapped with Capacitor).
 
 on:
   push:
+    paths:
+      - project.zip
   workflow_dispatch:
 
 jobs:
-  apk:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unzip the project
+      - name: Unzip and detect project type
         run: |
-          ZIP=$(ls *.zip | head -n 1)
-          echo "Using $ZIP"
-          mkdir -p /tmp/proj
-          unzip -q "$ZIP" -d /tmp/proj
-          # The project root is the folder that contains package.json
-          ROOT=$(dirname "$(find /tmp/proj -name package.json -not -path '*/node_modules/*' | head -n 1)")
+          set -e
+          rm -rf work && mkdir work
+          unzip -q project.zip -d work
+          ROOT=work
+          # zip made from a single folder: step into it
+          if [ "$(ls -A work | wc -l)" = "1" ] && [ -d "work/$(ls -A work)" ]; then
+            ROOT="work/$(ls -A work)"
+          fi
           echo "ROOT=$ROOT" >> "$GITHUB_ENV"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
+          if [ -f "$ROOT/pubspec.yaml" ]; then
+            echo "KIND=flutter" >> "$GITHUB_ENV"
+          elif [ -f "$ROOT/settings.gradle" ] || [ -f "$ROOT/settings.gradle.kts" ] || [ -f "$ROOT/build.gradle" ] || [ -f "$ROOT/build.gradle.kts" ]; then
+            echo "KIND=gradle" >> "$GITHUB_ENV"
+          elif [ -f "$ROOT/index.html" ]; then
+            echo "KIND=web" >> "$GITHUB_ENV"
+          else
+            echo "Could not detect the project type. Need pubspec.yaml, Gradle files or index.html."
+            ls -la "$ROOT"
+            exit 1
+          fi
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: "17"
 
-      - name: Install dependencies
-        working-directory: ${{ env.ROOT }}
-        run: |
-          pip install pillow
-          npm install --no-audit --no-fund
-
-      - name: Generate Android project
-        working-directory: ${{ env.ROOT }}
-        run: |
-          npx cap add android
-          python3 tools/prepare_android.py
-          npx cap sync android
-
-      - name: Build debug APK
-        working-directory: ${{ env.ROOT }}/android
-        run: ./gradlew assembleDebug --no-daemon
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      # ---------- Flutter ----------
+      - uses: subosito/flutter-action@v2
+        if: env.KIND == 'flutter'
         with:
-          name: stagehand-rp-apk
-          path: ${{ env.ROOT }}/android/app/build/outputs/apk/debug/*.apk
+          channel: stable
+          cache: true
+
+      - name: Build Flutter APK
+        if: env.KIND == 'flutter'
+        working-directory: ${{ env.ROOT }}
+        run: |
+          set -e
+          if [ ! -d android ]; then
+            flutter create --platforms=android --org com.zenai .
+          fi
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle* || true
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q 'android.permission.INTERNET' "$MANIFEST"; then
+            sed -i '0,/<manifest[^>]*>/s//&\n    <uses-permission android:name="android.permission.INTERNET"\/>/' "$MANIFEST"
+          fi
+          flutter pub get
+          flutter build apk --release
+
+      # ---------- Android Gradle ----------
+      - uses: gradle/actions/setup-gradle@v4
+        if: env.KIND == 'gradle'
+        with:
+          gradle-version: "8.9"
+
+      - name: Build Gradle APK
+        if: env.KIND == 'gradle'
+        working-directory: ${{ env.ROOT }}
+        run: |
+          set -e
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
+
+      # ---------- Static web app (Capacitor wrapper) ----------
+      - uses: actions/setup-node@v4
+        if: env.KIND == 'web'
+        with:
+          node-version: "20"
+
+      - name: Wrap web app and build APK
+        if: env.KIND == 'web'
+        run: |
+          set -e
+          mkdir -p wrap/www
+          cp -r "$ROOT"/. wrap/www/
+          cd wrap
+          npm init -y > /dev/null
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init ZenApp com.zenai.webapp --web-dir=www
+          npx cap add android
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      # ---------- Collect ----------
+      - name: Collect APK
+        run: |
+          set -e
+          mkdir -p dist
+          APK=$(find work wrap -name '*.apk' -path '*outputs*' 2>/dev/null | grep -i release | head -1 || true)
+          if [ -z "$APK" ]; then
+            APK=$(find work wrap -name '*.apk' -path '*outputs*' 2>/dev/null | head -1 || true)
+          fi
+          if [ -z "$APK" ]; then
+            echo "No APK was produced."
+            exit 1
+          fi
+          cp "$APK" dist/App.apk
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/App.apk
